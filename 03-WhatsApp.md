@@ -193,37 +193,399 @@ graph LR
 
 ### 3. End-to-End Encryption
 
+WhatsApp uses the **Signal Protocol**, widely considered the gold standard for E2E encryption. It combines three cryptographic primitives:
+
+| Primitive | Purpose |
+|-----------|---------|
+| **X3DH** (Extended Triple Diffie-Hellman) | Initial key agreement — establishes a shared secret between two parties |
+| **Double Ratchet** | Per-message key rotation — provides forward and future secrecy |
+| **Sender Key** | Group encryption — efficient fan-out for multi-party chats |
+
+---
+
+#### 3.1 Key Types
+
+Each device maintains three types of keys published to a **Key Server**:
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                    User A's Device                      │
+├─────────────────────────────────────────────────────────┤
+│  Identity Key Pair (IK)                                  │
+│  ├─ Long-term, permanent (regenerated only on reinstall) │
+│  └─ Ed25519 curve (257-bit)                              │
+│                                                          │
+│  Signed Pre-Key (SPK)                                    │
+│  ├─ Medium-term, rotated weekly/monthly                  │
+│  ├─ Signed by the Identity Key                           │
+│  └─ Includes signature for verification                  │
+│                                                          │
+│  One-Time Pre-Keys (OPK)                                 │
+│  ├─ Ephemeral, used once then discarded                   │
+│  ├─ Batch of 100 uploaded initially                      │
+│  ├─ Refilled as they're consumed (via background job)     │
+│  └─ If depleted, session falls back to SPK only           │
+└─────────────────────────────────────────────────────────┘
+```
+
+#### 3.2 Key Exchange (X3DH) — Detailed Flow
+
+```mermaid
+sequenceDiagram
+    participant A as Alice
+    participant KS as Key Server
+    participant B as Bob
+
+    Note over A: Step 1: Alice publishes keys on install
+    A->>KS: Store (IK_A, SPK_A, sig, OPK_A[])
+    KS->>A: Acknowledged
+
+    Note over B: Step 2: Bob initiates a conversation
+    B->>KS: Fetch Alice's keys
+    KS->>B: (IK_A, SPK_A, sig, OPK_A_0)
+
+    Note over B: Step 3: Bob verifies & computes
+    B->>B: Verify SPK_A sig using IK_A
+    B->>B: Generate ephemeral key pair (EK)
+    
+    Note over B: Step 4: Bob computes 4 DH agreements:
+    B->>B: DH1 = DH(IK_B, SPK_A)     — Bob's identity × Alice's signed pre-key
+    B->>B: DH2 = DH(EK, IK_A)        — Bob's ephemeral × Alice's identity
+    B->>B: DH3 = DH(EK, SPK_A)       — Bob's ephemeral × Alice's signed pre-key
+    B->>B: DH4 = DH(EK, OPK_A_0)     — Bob's ephemeral × Alice's one-time pre-key
+    
+    Note over B: Step 5: Derive shared secret
+    B->>B: SK = KDF(DH1 || DH2 || DH3 || DH4)
+    Note over B: SK = 32-byte Shared Secret Root Key
+
+    B->>A: Send (IK_B, EK, OPK_A_0_id) + first message encrypted with SK
+
+    Note over A: Step 6: Alice computes same SK
+    A->>A: Load OPK_A_0 (mark as used, delete)
+    A->>A: DH1 = DH(SPK_A, IK_B)
+    A->>A: DH2 = DH(IK_A, EK)
+    A->>A: DH3 = DH(SPK_A, EK)
+    A->>A: DH4 = DH(OPK_A_0, EK)
+    A->>A: SK = KDF(DH1 || DH2 || DH3 || DH4)
+    
+    Note over A,B: Both parties now have identical SK (Root Key)
+    Note over A,B: OPK_A_0 is consumed — cannot be reused (prevents replay)
+```
+
+> **Why 4 DH computations?** Each one provides a different security property:
+> - **DH1**: Authentication — binds Alice's and Bob's permanent identities
+> - **DH2**: Deniability — Bob's ephemeral key means Alice can deny knowledge
+> - **DH3**: Forward secrecy — ephemeral key destroys any long-term key compromise
+> - **DH4**: Replay protection — one-time pre-key ensures only one session can be established
+
+---
+
+#### 3.3 Double Ratchet — Per-Message Key Rotation
+
+After X3DH establishes the initial shared secret (Root Key SK), the **Double Ratchet** protocol takes over for ongoing communication.
+
 ```mermaid
 graph TD
-    subgraph "Key Exchange (Signal Protocol)"
-        A[User A] -->|1. Publish Identity Key +<br/>Signed Pre-Key +<br/>One-Time Pre-Keys| B[Key Server]
-        C[User B] -->|2. Fetch A's keys| B
-        C -->|3. Generate<br/>Ephemeral Key| C
-        C -->|4. Compute Shared Secret<br/>X3DH Key Agreement| C
-        C -->|5. Send first message +<br/>ephemeral key| A
-        A -->|6. Compute same<br/>shared secret| A
+    subgraph "Double Ratchet — Key Evolution Per Message"
+        direction LR
+        
+        RK[Root Key<br/>32 bytes] -- "KDF(RK, DH(our_ratchet, their_ratchet))" --> RK_NEW[New Root Key]
+        RK -- "KDF(RK, DH(...))" --> CK[Chain Key<br/>32 bytes]
+        CK -- "KDF(CK)" --> CK_NEXT[Next Chain Key]
+        CK -- "KDF(CK)" --> MK[Message Key<br/>80 bytes]
+        MK --> AES[AES-256-GCM<br/>Encrypt/Decrypt<br/>Message]
+        
+        style RK fill:#4a6,color:#fff
+        style RK_NEW fill:#4a6,color:#fff
+        style CK fill:#46a,color:#fff
+        style CK_NEXT fill:#46a,color:#fff
+        style MK fill:#a44,color:#fff
     end
 
-    subgraph "Session Established"
-        D[Both users now have<br/>a Double Ratchet session]
-        D --> E[Each message uses<br/>new symmetric keys]
-        E --> F[Forward secrecy:<br/>compromising one key<br/>doesn't expose past msgs]
-        E --> G[Future secrecy:<br/>compromised keys<br/>don't expose future msgs]
+    subgraph "Two Ratchets Combined"
+        DR[Diffie-Hellman Ratchet<br/>Rotates public keys → provides<br/>future secrecy]
+        KR["Symmetric Ratchet (KDF Chain)<br/>Rotates keys per message → provides<br/>forward secrecy"]
+    end
+
+    DR -->|Feeds into| KR
+    KR -->|Produces| MK
+```
+
+**The "Double" in Double Ratchet:**
+
+| Ratchet | Mechanism | Property |
+|---------|-----------|----------|
+| **DH Ratchet** | Each message includes a new DH public key; both parties exchange new keys periodically | **Future secrecy** — if current keys are compromised, future messages stay safe |
+| **Symmetric Ratchet (KDF Chain)** | Each message derives a new key from the previous via KDF | **Forward secrecy** — if current key is compromised, past messages stay safe |
+
+**Message Encryption Flow:**
+
+```
+Each outgoing message:
+
+1. Ratchet step:
+   - If it's time to rotate DH keys: generate new ratchet key pair (RK)
+   - Perform DH agreement with recipient's latest ratchet key
+   - KDF to produce new Root Key + new Chain Key
+
+2. Symmetric step:
+   - Chain Key → KDF → Message Key (80 bytes)
+   - 32 bytes: AES-256 key
+   - 32 bytes: HMAC-SHA256 key
+   - 16 bytes: IV (initialization vector)
+
+3. Encrypt:
+   - ciphertext = AES-256-GCM_Encrypt(plaintext, message_key, IV)
+   - Append ratchet public key (if rotated) + message counter
+
+4. Send:
+   - (ciphertext, ratchet_public_key, message_number, previous_chain_length)
+```
+
+```mermaid
+sequenceDiagram
+    participant A as Alice
+    participant B as Bob
+
+    Note over A: Alice has: RK_0, CK_send_0
+    A->>A: MK_1 = KDF(CK_send_0)
+    A->>A: CK_send_1 = KDF(CK_send_0)
+    A->>A: CT_1 = AES-256-GCM("Hello!", MK_1)
+    A->>B: CT_1 + msg_number=1 + ratchet_pk_A
+    
+    Note over B: Bob receives, derives same MK
+    B->>B: MK_1 = KDF(CK_recv_0) [matches CK_send_0]
+    B->>B: "Hello!" = AES-256-GCM_Decrypt(CT_1, MK_1)
+    B->>B: CK_recv_1 = KDF(CK_recv_0)
+    
+    Note over A,B: Every message burns the old chain key<br/>Compromising CK_send_5 cannot decrypt messages 1-4<br/>Compromising RK_0 cannot decrypt anything after DH ratchet rotates
+```
+
+---
+
+#### 3.4 Message Encryption — Full Packet Format
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                   WhatsApp Message Packet                    │
+├─────────────────────────────────────────────────────────────┤
+│  Version (1 byte)          │  0x03 (Signal Protocol v3)     │
+├─────────────────────────────────────────────────────────────┤
+│  Sender Identity Key       │  32 bytes (IK_A public)        │
+├─────────────────────────────────────────────────────────────┤
+│  Receiver Identity Key     │  32 bytes (IK_B public)        │
+├─────────────────────────────────────────────────────────────┤
+│  Ephemeral Key             │  32 bytes (if DH ratchet step) │
+├─────────────────────────────────────────────────────────────┤
+│  One-Time Pre-Key ID       │  4 bytes (if first message)    │
+├─────────────────────────────────────────────────────────────┤
+│  Message Number            │  4 bytes (monotonic counter)   │
+├─────────────────────────────────────────────────────────────┤
+│  Previous Chain Length     │  4 bytes (for skipped msgs)    │
+├─────────────────────────────────────────────────────────────┤
+│  Ciphertext                │  Variable (AES-256-GCM)        │
+│  ┌──────────────────────────────────────────────────────┐   │
+│  │  Payload (encrypted with Message Key)                │   │
+│  │  ├── Message content (text/media metadata)           │   │
+│  │  ├── Media blob ID (if image/video/audio)            │   │
+│  │  └── Encryption tag (HMAC-SHA256, 32 bytes)          │   │
+│  └──────────────────────────────────────────────────────┘   │
+├─────────────────────────────────────────────────────────────┤
+│  Padding                  │  0-128 bytes (traffic analysis) │
+└─────────────────────────────────────────────────────────────┘
+
+Total overhead: ~100-150 bytes per message
+```
+
+#### 3.5 Encryption Layers
+
+```
+┌───────────────────────────────────────────────┐
+│  Application Layer                             │
+│  Message: "Hello!" (plaintext)                 │
+├───────────────────────────────────────────────┤
+│  E2E Encryption (Signal Protocol)              │
+│  ├─ X3DH key agreement (first message only)    │
+│  ├─ Double Ratchet (every subsequent message)  │
+│  ├─ AES-256-GCM (payload encryption)           │
+│  └─ HMAC-SHA256 (integrity verification)       │
+│  Result: ciphertext — only recipient decrypts  │
+│  Server sees: encrypted blob + routing metadata │
+├───────────────────────────────────────────────┤
+│  Transport Security (TLS 1.3)                  │
+│  ├─ Elliptic curve key exchange                │
+│  ├─ AES-256-GCM (in-transit encryption)        │
+│  └─ Protects: IP addresses, packet timing,     │
+│       message size from ISP/man-in-the-middle  │
+├───────────────────────────────────────────────┤
+│  Network Layer                                 │
+│  TCP/TLS packets over Internet                 │
+└───────────────────────────────────────────────┘
+
+Security guarantees at each layer:
+
+│ Property          │ TLS 1.3 │ Signal Protocol │
+│───────────────────│─────────│─────────────────│
+│ Hides content     │    ✓    │       ✓         │
+│ Hides metadata*   │    ✓    │       ✗         │
+│ Forward secrecy   │    ✓    │       ✓         │
+│ Future secrecy    │    ✗    │       ✓         │
+│ Deniability       │    ✗    │       ✓         │
+│ Post-compromise   │    ✗    │       ✓         │
+│ security          │         │                 │
+
+*Metadata = who is talking to whom, when, message sizes
+```
+
+---
+
+#### 3.6 Forward Secrecy & Future Secrecy
+
+```mermaid
+graph LR
+    subgraph "Timeline of Key Compromise"
+        T0[Time T₀<br/>Secure] --> T1[Time T₁<br/>Secure]
+        T1 --> T2[Time T₂<br/>KEY COMPROMISED]
+        T2 --> T3[Time T₃<br/>Secure again]
+        T3 --> T4[Time T₄<br/>Secure]
+    end
+
+    subgraph "Forward Secrecy"
+        FS1[Attacker gets<br/>current key at T₂]
+        FS2[Can they decrypt<br/>T₀ or T₁ messages?]
+        FS3[NO — those used<br/>different chain keys<br/>already burned by KDF]
+        
+        FS1 --> FS2 --> FS3
+    end
+
+    subgraph "Future Secrecy (Post-Compromise)"
+        PS1[Attacker gets<br/>current key at T₂]
+        PS2[Can they decrypt<br/>T₃ or T₄ messages?]
+        PS3[NO — DH ratchet rotates<br/>public keys; attacker lacks<br/>new ephemeral private keys]
+        
+        PS1 --> PS2 --> PS3
     end
 ```
 
-#### Encryption Layers
+| Property | Definition | How Signal Achieves It |
+|----------|-----------|----------------------|
+| **Forward secrecy** | Past messages cannot be decrypted even if current keys are compromised | Symmetric ratchet: each message uses a KDF-derived key; old chain keys are irreversibly burned |
+| **Future secrecy** (Post-compromise) | Future messages stay secure even after a key compromise | DH ratchet: the next DH exchange creates a new Root Key that the attacker cannot compute |
+
+---
+
+#### 3.7 Safety Numbers — Key Verification
+
+WhatsApp shows a **"Safety Number"** (60-digit fingerprint) to allow users to verify each other's identity:
 
 ```
-Message on Phone:   "Hello!" (plaintext)
-↓
-E2E Encrypted:      Signal Protocol (AES-256-GCM + HMAC-SHA256)
-                    Only sender & recipient can decrypt
-                    Server sees only ciphertext
-↓
-TLS Encrypted:      Transport Layer Security (HTTPS/WSS)
-                    Protects in transit between client & server
+How Safety Numbers are derived:
+
+fingerprint = SHA256(IK_A_public || IK_B_public)
+             → 32 bytes → split into 12 groups of 5 digits → "12345 67890 ..."
+
+Where: IK_A and IK_B are the Identity Key public values
 ```
+
+```mermaid
+sequenceDiagram
+    participant A as Alice
+    participant S as Server
+    participant B as Bob
+
+    Note over A: Alice scans Bob's QR code
+    rect rgb(200, 230, 200)
+        A->>B: IRL / QR code (IK_B_public)
+        B->>A: IRL / QR code (IK_A_public)
+    end
+    
+    A->>A: Compute expected = SHA256(IK_A || IK_B)
+    B->>B: Compute expected = SHA256(IK_A || IK_B)
+    
+    alt Fingerprints match
+        A->>A: Mark B as "Verified ✓"
+        Note over A,B: Man-in-the-middle is impossible
+    else Fingerprints differ
+        A->>A: Show warning! Someone may be intercepting
+    end
+```
+
+- Safety numbers change if either party reinstalls WhatsApp (new Identity Key)
+- Verification is **out-of-band** (QR code scan in person, or comparing digits)
+- Without verification: E2E encryption still works — but you trust the server delivered the correct keys
+- With verification: you've confirmed you have the **genuine** keys for that contact
+
+---
+
+#### 3.8 Group E2E — Sender Key Protocol
+
+Groups use a separate protocol called **Sender Key** (formerly Group Messaging):
+
+```mermaid
+graph TD
+    subgraph "Group Setup"
+        A[Alice creates group] --> A1[Generate Sender Key:<br/>32-byte random seed]
+        A1 --> A2[Generate Sender Chain:<br/>ratchet_key + chain_key]
+        A2 --> A3[Encrypt Sender Key for<br/>each member individually<br/>using 1:1 Double Ratchet]
+        A3 -->|to Bob| B[Bob stores Alice's<br/>Sender Key entry]
+        A3 -->|to Charlie| C[Charlie stores Alice's<br/>Sender Key entry]
+        A3 -->|to Diana| D[Diana stores Alice's<br/>Sender Key entry]
+    end
+
+    subgraph "Sending a Group Message"
+        E[Alice sends message] --> E1[Encrypt using Alice's<br/>Sender Chain Key]
+        E1 --> E2[Single ciphertext<br/>for all members]
+        E2 -->|Same ciphertext| B
+        E2 -->|Same ciphertext| C
+        E2 -->|Same ciphertext| D
+        B --> B1[Decrypt using Alice's<br/>stored Sender Key]
+        C --> C1[Decrypt using Alice's<br/>stored Sender Key]
+        D --> D1[Decrypt using Alice's<br/>stored Sender Key]
+    end
+
+    subgraph "Key Properties"
+        F1[O(1) encryption: 1 ciphertext<br/>for N recipients]
+        F2[Each member has their own<br/>Sender Key for outgoing msgs]
+        F3[Server is a dumb router:<br/>forwards same blob to all]
+    end
+```
+
+> **Important limitation:** Sender Key does NOT provide forward secrecy for group messages. If a group member's Sender Key is compromised, all past messages from that sender in that group can be decrypted. This is a known trade-off for performance at scale.
+>
+> WhatsApp's message is: group chats are "as secure as possible for the group size." For sensitive conversations, use 1:1 chats.
+
+---
+
+#### 3.9 Key Lifecycle
+
+| Event | What Happens to Keys |
+|-------|---------------------|
+| **Install WhatsApp** | Generate keys: IK, SPK, OPK batch (100). Upload to server. |
+| **First message to contact** | X3DH key exchange. Consume 1 OPK. Establish Double Ratchet session. |
+| **Send message** | Symmetric ratchet: KDF chain key → message key. Encrypt. |
+| **Receive message** | Derive same message key from receiving chain. Decrypt. Ack. |
+| **After ~50 messages** (configurable) | DH ratchet: rotate ratchet key pair. KDF new root key. |
+| **No messages for 30 days** | Session expires. Re-initiate X3DH to restore. |
+| **Reinstall WhatsApp** | New identity key generated. Safety numbers change for all contacts. |
+| **Daily/Weekly** | Background job refills OPK on server if depleted. |
+| **Group creation** | Generate Sender Key. Distribute encrypted via 1:1 sessions. |
+
+---
+
+#### 3.10 What E2E Does NOT Protect
+
+Despite the cryptography, some metadata remains visible to WhatsApp's servers:
+
+| Exposed to WhatsApp Server | Protected from WhatsApp Server |
+|---------------------------|-------------------------------|
+| Who is talking to whom | Message content |
+| Message timestamps | Shared media (separately encrypted) |
+| Message size (approx.) | Call content (separate E2E via SRTP) |
+| IP addresses (TLS visible) | Contact names |
+| Device information | Profile photos (in some regions) |
+| Group membership | Group titles & icons (in some regions) |
+
+> **Bottom line:** WhatsApp's E2E encryption uses the Signal Protocol — X3DH for initial key exchange (4 DH agreements → unique shared secret), Double Ratchet for ongoing messaging (ratcheting keys per message for forward + future secrecy), and Sender Key for group efficiency (O(1) encryption). The server is a **dumb pipe** — it routes encrypted blobs it cannot read.
 
 ### 4. Group Chat Architecture
 

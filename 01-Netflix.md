@@ -672,7 +672,7 @@ graph TD
     end
 
     subgraph "Application Cache"
-        AC[EVCache (Memcached)<br/>~100s TBs globally<br/>: recommendations, search<br/>Hit rate: 70%]
+        AC["EVCache (Memcached)<br/>~100s TBs globally<br/>: recommendations, search<br/>Hit rate: 70%"]
     end
 
     subgraph "Origin"
